@@ -16,6 +16,12 @@
 - SmartDNS 日志目录必须挂载到宿主机 `data/smartdns/log`，方便排查 `/var/log/smartdns/smartdns.log` 中的启动失败原因。
 - `panbox-sync.sh` 的数据目录初始化必须创建 `data/smartdns/log`，并仅在 `smartdns.conf` 缺失时生成默认配置；不要覆盖用户已有配置。
 
+## 安全约束
+
+- `docker.sock` 只能挂载给 `docker-proxy`，不要挂载给 `panbox-sync` 或其他容器；能访问它就等于拥有宿主机 root 权限。
+- `docker-proxy` 只放行按名称查看、启动、重启指定容器，不要放行 `exec`、创建容器或低于 1.24 的接口版本。
+- 内置 OpenList 端口默认绑定 `127.0.0.1`；更新已有安装时保持用户原来的访问范围，不要静默改变。对外开放时只写端口号，不要写 `0.0.0.0`，否则 IPv6 用户会断开。
+
 ## 验证要求
 
 - 修改 `panbox-sync.sh` 后至少运行：`bash -n deploy/panbox-sync.sh`。

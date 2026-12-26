@@ -2,7 +2,7 @@
 
 #==============================================================================
 # PanBox Sync 管理脚本
-# 版本：2026.09.07.1
+# 版本：2026.12.26.1
 # 用途：安装、更新、重启、停止、卸载 PanBox Sync 文件同步系统
 #
 # 快速安装（国内用户推荐使用代理加速）：
@@ -28,7 +28,7 @@ NC='\033[0m' # No Color
 
 # 配置变量
 INSTALL_DIR="${INSTALL_DIR:-/opt/panbox-sync}"
-SCRIPT_VERSION="2026.11.07.1"
+SCRIPT_VERSION="2026.12.26.1"
 SELF_UPDATE_RESTARTED_ENV="PANBOX_SCRIPT_SELF_UPDATED"
 EXTRA_COMPOSE_FILE="$INSTALL_DIR/docker-compose.extra.yml"
 EXTRA_DISK_MOUNT_ROOT="/data/disks"
@@ -841,6 +841,114 @@ EOF
 }
 
 #==============================================================================
+# 内置 OpenList 端口的访问范围
+#==============================================================================
+
+# OPENLIST_PORT 只写端口时对外开放（IPv4 与 IPv6）；带上地址时只监听该地址，如 127.0.0.1:5244 仅本机可访问
+set_openlist_publish() {
+    local env_file="$INSTALL_DIR/.env"
+    local value="$1"
+
+    if grep -q "^OPENLIST_PORT=" "$env_file" 2>/dev/null; then
+        sed -i.bak "s/^OPENLIST_PORT=.*/OPENLIST_PORT=$value/" "$env_file" && rm -f "$env_file.bak"
+        return 0
+    fi
+
+    # 文件末尾没有换行时先补上，避免和最后一行连在一起
+    if [ -s "$env_file" ] && [ -n "$(tail -c 1 "$env_file")" ]; then
+        echo "" >> "$env_file"
+    fi
+    echo "OPENLIST_PORT=$value" >> "$env_file"
+}
+
+read_openlist_port_setting() {
+    sed -n 's/^OPENLIST_PORT=//p' "$INSTALL_DIR/.env" 2>/dev/null | tail -n 1 | tr -d "\"' \r"
+}
+
+# 没有设置时以部署文件的默认值为准：旧版默认对外开放，新版默认仅本机
+get_openlist_publish() {
+    local value
+    value=$(read_openlist_port_setting)
+    if [ -n "$value" ]; then
+        echo "$value"
+    elif grep -qF 'OPENLIST_PORT:-5244}' "$INSTALL_DIR/docker-compose.yml" 2>/dev/null; then
+        echo "5244"
+    else
+        echo "127.0.0.1:5244"
+    fi
+}
+
+# 旧版本默认对外开放 5244。更新时保持原样，避免正在直接使用 OpenList / WebDAV 的用户突然断开，
+# 由 show_openlist_exposure 提醒用户自行关闭。
+keep_existing_openlist_exposure() {
+    if [ -z "$(read_openlist_port_setting)" ]; then
+        set_openlist_publish "5244"
+    fi
+}
+
+show_openlist_exposure() {
+    local publish
+    publish=$(get_openlist_publish)
+
+    case "$publish" in
+        127.0.0.1:*)
+            print_info "内置 OpenList 端口仅本机可访问；需要从其他设备访问时，请使用菜单 8 开启"
+            ;;
+        0.0.0.0:* | "[::]:"*)
+            print_openlist_open_warning
+            ;;
+        *:*)
+            print_info "内置 OpenList 端口只能通过 ${publish%:*} 访问"
+            ;;
+        *)
+            print_openlist_open_warning
+            ;;
+    esac
+}
+
+print_openlist_open_warning() {
+    print_warning "内置 OpenList 端口正在对外开放，任何人都能访问它的登录页"
+    print_warning "如果你不直接使用 OpenList（包括 WebDAV 和自己绑定的域名），请使用菜单 8 关闭"
+}
+
+switch_openlist_exposure() {
+    print_header "OpenList 外部访问开关"
+    require_docker_runtime
+
+    if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
+        print_error "未检测到已安装的 PanBox Sync，请先执行安装"
+        return 1
+    fi
+
+    local publish target prompt
+    publish=$(get_openlist_publish)
+    if [[ "$publish" == 127.0.0.1:* ]]; then
+        target="${publish##*:}"
+        prompt="当前仅本机可访问。确认对外开放 OpenList 端口？[y/N]: "
+    else
+        target="127.0.0.1:${publish##*:}"
+        prompt="当前可从其他设备访问。确认改为仅本机可访问？PanBox Sync 本身不受影响 [y/N]: "
+    fi
+
+    print_warning "切换需要重建 PanBox Sync 容器，正在进行的任务会中断并在启动后恢复"
+    read -p "$prompt" confirm < /dev/tty
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        print_info "未做修改"
+        return 0
+    fi
+
+    set_openlist_publish "$target"
+    cd "$INSTALL_DIR"
+    if run_compose up -d; then
+        print_success "设置已生效"
+        show_openlist_exposure
+    else
+        print_error "服务重建失败，请检查 Compose 配置"
+        return 1
+    fi
+}
+
+#==============================================================================
 # sysctl 网络优化函数
 #==============================================================================
 
@@ -918,7 +1026,8 @@ install_panbox() {
     # 查找可用端口
     print_info "检测可用端口..."
     AVAILABLE_PORT=$(find_available_port)
-    AVAILABLE_OPENLIST_PORT=$(find_available_openlist_port)
+    # 新安装的 OpenList 端口默认仅本机可访问
+    AVAILABLE_OPENLIST_PORT="127.0.0.1:$(find_available_openlist_port)"
     print_success "端口检测完成"
 
     # 创建 .env 文件
@@ -980,11 +1089,18 @@ update_panbox() {
         exit 1
     fi
 
+    # 新增的辅助镜像先拉好，拉取失败时旧服务仍在运行
+    if ! run_compose pull docker-proxy; then
+        print_error "docker-proxy 镜像拉取失败，当前服务未受影响，请检查网络后重试"
+        exit 1
+    fi
+
     # 删除旧容器后执行数据迁移；绑定挂载的数据目录和业务文件保持不变
     stop_compose_services
     ensure_data_directories
     migrate_openlist_data_dir
     create_env_file
+    keep_existing_openlist_exposure
 
     # 拉取最新镜像
     print_info "拉取最新镜像..."
@@ -1147,6 +1263,7 @@ show_access_info() {
     fi
 
     echo ""
+    show_openlist_exposure
     print_warning "💾 请保存以上访问地址"
     print_warning "首次使用：请在 PanBox Sync 界面注册账号并激活后登录"
     echo ""
@@ -1178,6 +1295,7 @@ EOF
     echo "  5) 增加空间"
     echo "  6) 卸载 PanBox Sync（删除本地全部数据）"
     echo "  7) 应用网络优化（BBR / FQ / TCP Fast Open）"
+    echo "  8) 开启或关闭 OpenList 外部访问（5244 端口）"
     echo "  0) 退出"
     echo ""
 }
@@ -1193,7 +1311,7 @@ main() {
 
     while true; do
         show_menu
-        read -p "请输入选项 [0-7]: " choice < /dev/tty
+        read -p "请输入选项 [0-8]: " choice < /dev/tty
 
         case $choice in
             1)
@@ -1224,12 +1342,16 @@ main() {
                 apply_network_sysctl_optimizations
                 read -p "按 Enter 键返回菜单..." < /dev/tty
                 ;;
+            8)
+                switch_openlist_exposure || true
+                read -p "按 Enter 键返回菜单..." < /dev/tty
+                ;;
             0)
                 print_info "退出脚本"
                 exit 0
                 ;;
             *)
-                print_error "无效选项，请输入 0-7"
+                print_error "无效选项，请输入 0-8"
                 sleep 2
                 ;;
         esac

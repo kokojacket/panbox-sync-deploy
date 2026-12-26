@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased] - 2026-12-26
+
+### Security
+- `docker-compose.yml`：PanBox Sync 不再直接挂载 `docker.sock`。原先只要程序被攻破，攻击者就能通过它拿到整台服务器的 root 权限。现改由新增的 `docker-proxy` 容器（`wollomatic/socket-proxy`，只读、无特权、不通外网）代为转发，只放行“查看 / 启动 / 重启” SmartDNS 与外置 OpenList 两个指定容器，创建容器、进入容器执行命令等请求一律拒绝。设置页的重启与清理 DNS 缓存功能照常使用，需要搭配同期发布的 PanBox Sync 镜像。
+- `docker-compose.yml`：内置 OpenList 的 5244 端口默认只允许宿主机本机访问。`OPENLIST_PORT` 现在可以带上地址：`127.0.0.1:5244` 仅本机，只写 `5244` 则对外开放。PanBox Sync 自身使用 OpenList 不受影响。
+- `panbox-sync.sh`：全新安装默认关闭 OpenList 外部访问；更新已有安装时保持原来的访问范围并给出提醒，避免正在直接使用 OpenList / WebDAV 的用户突然断开。新增菜单 8，可随时开启或关闭。
+
+### Changed
+- `panbox-sync.sh`：更新时先拉取 `docker-proxy` 镜像再停止旧服务，拉取失败不影响正在运行的服务。
+- `panbox-sync.sh`：脚本版本更新为 `2026.12.26.1`。
+
 ## [Unreleased] - 2026-11-07
 
 ### Fixed

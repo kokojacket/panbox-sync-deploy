@@ -20,26 +20,50 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # 唯一能接触宿主机 Docker 的容器：只放行“查看 / 启动 / 重启”下面两个指定名称的容器，其余请求一律拒绝。
+  # 直接把 docker.sock 交给 PanBox Sync 等于把宿主机的 root 权限交给它，请不要改回去。
+  docker-proxy:
+    image: wollomatic/socket-proxy:1.13.2
+    container_name: panbox-docker-proxy
+    # 查看宿主机 GID: getent group docker（脚本会自动检测并写入 .env）
+    user: "65534:${DOCKER_GID:-999}"
+    command:
+      - "-loglevel=info"
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=panbox-sync"
+      # 接口版本限定为 1.24 以上：更早的接口允许在启动容器时附带特权参数
+      - "-allowGET=(/v1\\.(2[4-9]|[3-9][0-9]))?/(_ping|version|containers/(${SMARTDNS_CONTAINER_NAME:-panbox-smartdns}|${OPENLIST_CONTAINER_NAME:-openlist})/json)"
+      - "-allowPOST=(/v1\\.(2[4-9]|[3-9][0-9]))?/containers/(${SMARTDNS_CONTAINER_NAME:-panbox-smartdns}|${OPENLIST_CONTAINER_NAME:-openlist})/(start|restart)"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    networks:
+      - docker-control
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   panbox-sync:
     image: kokojacket/panbox-sync:latest
     container_name: panbox-sync
     depends_on:
       - smartdns
+      - docker-proxy
     ports:
       - "${BACKEND_PORT:-8000}:8000"
-      # 可选：暴露内置 OpenList 端口（仅当 ENABLE_INTERNAL_OPENLIST=true 时需要）
-      # 格式：宿主机端口:容器内端口（容器内固定使用 5244）
-      - "${OPENLIST_PORT:-5244}:5244"
+      # 内置 OpenList 默认只允许宿主机本机访问；PanBox Sync 自身使用它不受影响。
+      # 需要从其他设备访问时，在 .env 中设置 OPENLIST_PORT=5244（只写端口即对外开放，管理脚本菜单 8 可以切换）
+      - "${OPENLIST_PORT:-127.0.0.1:5244}:5244"
     volumes:
       # 挂载统一数据根（包含数据库、下载、上传、日志、OpenList、SmartDNS 数据）
       - ./data:/data
-      # 挂载 Docker socket 用于容器管理（重启 OpenList / SmartDNS）
-      # 注意：需要宿主机 docker 组权限，通过 group_add 或 chmod 666 解决
-      - /var/run/docker.sock:/var/run/docker.sock
-    # 添加 docker 组权限（自动检测，通过 .env 文件配置）
-    # 查看宿主机 GID: getent group docker
-    group_add:
-      - "${DOCKER_GID:-999}"  # 从 .env 读取，默认 999
     environment:
       # 生产模式（禁用自动重载以提升性能和稳定性）
       - ENVIRONMENT=production
@@ -57,6 +81,8 @@ services:
       # 内置 OpenList 数据目录（默认收口到统一数据根下）
       - INTERNAL_OPENLIST_DATA=/data/openlist
       # ========== Docker 容器管理 ==========
+      # 通过上面的 docker-proxy 重启 OpenList / SmartDNS，不直接接触 docker.sock
+      - DOCKER_HOST=tcp://docker-proxy:2375
       - OPENLIST_CONTAINER_NAME=${OPENLIST_CONTAINER_NAME:-openlist}
       - SMARTDNS_CONTAINER_NAME=${SMARTDNS_CONTAINER_NAME:-panbox-smartdns}
       # 可选：覆盖默认设置
@@ -70,6 +96,7 @@ services:
     networks:
       panbox-network:
         ipv4_address: 172.28.0.10
+      docker-control:
     restart: unless-stopped
     logging:
       driver: "json-file"
@@ -84,6 +111,10 @@ services:
       start_period: 120s
 
 networks:
+  # 只连接 docker-proxy 与 PanBox Sync，不通外网
+  docker-control:
+    name: panbox-docker-control
+    internal: true
   panbox-network:
     name: panbox-network
     driver: bridge

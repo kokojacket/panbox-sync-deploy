@@ -33,6 +33,7 @@ update_panbox
 
 cat > "$test_root/expected" <<'EOF'
 download
+compose pull docker-proxy
 stop
 pull
 compose up -d --force-recreate
